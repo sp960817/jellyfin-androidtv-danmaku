@@ -4,75 +4,47 @@ import kotlin.math.abs
 
 /**
  * Interpolates media time between player samples so danmaku can animate on the
- * display refresh without jumping every time the overlay polls the player.
+ * display refresh.
  *
- * Pause, resume, buffering, speed changes and seeks snap immediately. Small
- * drift while playing is slewed so the clock stays aligned without a visible
- * hitch. The player sample is ignored while frozen unless the user seeks.
+ * Only seeks move the clock discontinuously. Smaller differences are absorbed by
+ * running slightly faster or slower, because samples can be stale by a polling
+ * interval and jumping to them would visibly shift every comment on screen. For the
+ * same reason pausing freezes the clock where it is.
  */
-internal class DanmakuPlaybackClock(
-	private val seekDiscontinuityMs: Long = SEEK_DISCONTINUITY_MS,
-	private val slewThresholdMs: Long = SLEW_THRESHOLD_MS,
-	private val slewFraction: Float = SLEW_FRACTION,
-) {
+internal class DanmakuPlaybackClock {
 	private var anchorPositionMs = 0L
 	private var anchorUptimeMs = 0L
-	private var playbackSpeed = 1f
+	private var rate = 1f
 	private var running = false
 	private var hasAnchor = false
 
-	fun sync(
-		positionMs: Long,
-		isPlaying: Boolean,
-		playbackSpeed: Float,
-		nowUptimeMs: Long,
-	) {
-		val safeSpeed = playbackSpeed.coerceIn(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+	fun sync(positionMs: Long, isPlaying: Boolean, playbackSpeed: Float, nowUptimeMs: Long) {
+		val speed = playbackSpeed.coerceIn(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
 		val predictedPositionMs = positionAt(nowUptimeMs)
-		val speedChanged = abs(safeSpeed - this.playbackSpeed) > PLAYBACK_SPEED_EPSILON
 		val driftMs = positionMs - predictedPositionMs
-		when {
-			!hasAnchor -> snap(positionMs, safeSpeed, nowUptimeMs, isPlaying)
-			isPlaying != running || speedChanged -> snap(positionMs, safeSpeed, nowUptimeMs, isPlaying)
-			abs(driftMs) >= seekDiscontinuityMs -> snap(positionMs, safeSpeed, nowUptimeMs, isPlaying)
-			!isPlaying -> {
-				if (abs(positionMs - anchorPositionMs) >= seekDiscontinuityMs) {
-					snap(positionMs, safeSpeed, nowUptimeMs, isPlaying = false)
-				}
-			}
-			abs(driftMs) >= slewThresholdMs -> {
-				anchorPositionMs = predictedPositionMs + (driftMs * slewFraction).toLong()
-				anchorUptimeMs = nowUptimeMs
-				this.playbackSpeed = safeSpeed
-				running = true
-			}
+		val seeked = !hasAnchor || abs(driftMs) >= SEEK_DISCONTINUITY_MS
+		anchorPositionMs = if (seeked) positionMs else predictedPositionMs
+		anchorUptimeMs = nowUptimeMs
+		rate = if (seeked || abs(driftMs) < DRIFT_TOLERANCE_MS) {
+			speed
+		} else {
+			speed * (1f + (driftMs / DRIFT_CORRECTION_MS).coerceIn(-MAX_RATE_CORRECTION, MAX_RATE_CORRECTION))
 		}
+		running = isPlaying
 		hasAnchor = true
 	}
 
 	fun positionAt(nowUptimeMs: Long): Long {
-		if (!hasAnchor || !running) return anchorPositionMs
-		return anchorPositionMs + ((nowUptimeMs - anchorUptimeMs) * playbackSpeed).toLong()
+		if (!running) return anchorPositionMs
+		return anchorPositionMs + ((nowUptimeMs - anchorUptimeMs) * rate).toLong()
 	}
 
-	private fun snap(
-		positionMs: Long,
-		playbackSpeed: Float,
-		nowUptimeMs: Long,
-		isPlaying: Boolean,
-	) {
-		anchorPositionMs = positionMs
-		anchorUptimeMs = nowUptimeMs
-		this.playbackSpeed = playbackSpeed
-		running = isPlaying
-	}
-
-	companion object {
+	private companion object {
 		const val SEEK_DISCONTINUITY_MS = 400L
-		const val SLEW_THRESHOLD_MS = 24L
-		const val SLEW_FRACTION = 0.35f
+		const val DRIFT_TOLERANCE_MS = 24L
+		const val DRIFT_CORRECTION_MS = 1_000f
+		const val MAX_RATE_CORRECTION = 0.1f
 		const val MIN_PLAYBACK_SPEED = 0.25f
 		const val MAX_PLAYBACK_SPEED = 4f
-		const val PLAYBACK_SPEED_EPSILON = 0.001f
 	}
 }

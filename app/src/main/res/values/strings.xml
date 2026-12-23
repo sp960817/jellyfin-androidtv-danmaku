@@ -702,6 +702,8 @@
 	<string name="pref_danmaku_display_area">Display area</string>
 	<string name="pref_danmaku_speed">Scroll speed</string>
 	<string name="pref_danmaku_time_offset">Time offset</string>
+	<string name="pref_danmaku_allow_overlap">Allow overlap</string>
+	<string name="pref_danmaku_allow_overlap_description">Show more scrolling danmaku by letting them pass over fixed danmaku</string>
 	<string name="danmaku_current_match">Current match: %1$s</string>
 	<string name="danmaku_match_pending">Matching…</string>
 	<string name="danmaku_manual_search">Match danmaku manually</string>
@@ -719,6 +721,12 @@
 	<string name="danmaku_manual_match_loaded">Manual match saved · %1$d comments loaded</string>
 	<string name="danmaku_api_required">Configure the danmaku source address first</string>
 	<string name="danmaku_load_failed">Unable to load danmaku</string>
+	<string name="danmaku_turned_on">Danmaku turned on</string>
+	<string name="danmaku_turned_off">Danmaku turned off</string>
+	<string name="danmaku_loaded">%1$d danmaku loaded</string>
+	<string name="danmaku_match_failed">Danmaku matching failed</string>
+	<string name="danmaku_match_not_found">No matching danmaku found</string>
+	<string name="danmaku_request_failed">Danmaku source request failed (HTTP %1$d) %2$s</string>
     <string name="bitstream_eac3">Bitstream Dolby Digital Plus</string>
     <string name="bitstream_dts">Bitstream Digital Theater System</string>
     <string name="bitstream_truehd">Bitstream Dolby TrueHD</string>

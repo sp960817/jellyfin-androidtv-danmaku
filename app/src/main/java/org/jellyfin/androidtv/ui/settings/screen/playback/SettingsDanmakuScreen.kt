@@ -42,6 +42,7 @@ fun SettingsDanmakuScreen() {
 	var displayArea by rememberPreference(preferences, UserPreferences.danmakuDisplayArea)
 	var speed by rememberPreference(preferences, UserPreferences.danmakuSpeed)
 	var offset by rememberPreference(preferences, UserPreferences.danmakuTimeOffset)
+	var allowOverlap by rememberPreference(preferences, UserPreferences.danmakuAllowOverlap)
 	var editingSource by remember { mutableStateOf(false) }
 
 	if (editingSource) {
@@ -100,6 +101,15 @@ fun SettingsDanmakuScreen() {
 			DanmakuRange(R.string.pref_danmaku_time_offset, "danmaku_time_offset", offset.toFloat(), -30_000f, 30_000f, 500f, "%+.1fs".format(offset / 1000f)) {
 				offset = it.toLong()
 			}
+		}
+		item {
+			ListButton(
+				headingContent = { Text(stringResource(R.string.pref_danmaku_allow_overlap)) },
+				captionContent = { Text(stringResource(R.string.pref_danmaku_allow_overlap_description)) },
+				trailingContent = { Checkbox(checked = allowOverlap) },
+				onClick = { allowOverlap = !allowOverlap },
+				modifier = Modifier.focusKey("danmaku_allow_overlap"),
+			)
 		}
 	}
 }

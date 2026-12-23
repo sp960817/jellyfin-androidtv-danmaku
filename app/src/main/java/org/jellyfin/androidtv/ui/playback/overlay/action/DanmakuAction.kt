@@ -50,6 +50,12 @@ class DanmakuAction(
 				fragment.clearManualDanmakuMatch()
 			}.apply { isEnabled = fragment.hasManualDanmakuMatch() }
 
+			val allowOverlap = preferences[UserPreferences.danmakuAllowOverlap]
+			item(context.getString(R.string.pref_danmaku_allow_overlap)) {
+				preferences[UserPreferences.danmakuAllowOverlap] = !allowOverlap
+				fragment.refreshDanmaku()
+			}.apply { isCheckable = true; isChecked = allowOverlap }
+
 			val displayArea = preferences[UserPreferences.danmakuDisplayArea]
 			subMenu("${context.getString(R.string.pref_danmaku_display_area)} · $displayArea%") {
 				listOf(25, 50, 75, 100).forEach { value ->
@@ -92,7 +98,7 @@ class DanmakuAction(
 
 			val offsetMs = preferences[UserPreferences.danmakuTimeOffset]
 			subMenu("${context.getString(R.string.pref_danmaku_time_offset)} · ${formatOffset(offsetMs)}") {
-				listOf(-2_000L, -1_000L, 0L, 1_000L, 2_000L).forEach { value ->
+				listOf(-2_000L, -1_000L, -500L, 0L, 500L, 1_000L, 2_000L).forEach { value ->
 					item(formatOffset(value)) {
 						preferences[UserPreferences.danmakuTimeOffset] = value
 						fragment.refreshDanmaku()

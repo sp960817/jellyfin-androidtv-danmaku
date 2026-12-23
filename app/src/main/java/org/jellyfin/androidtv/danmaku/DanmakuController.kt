@@ -6,7 +6,9 @@ import android.text.InputType
 import android.view.View
 import android.widget.EditText
 import android.widget.Toast
+import androidx.annotation.StringRes
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,10 +27,12 @@ class DanmakuController @JvmOverloads constructor(
 	private val preferences: UserPreferences,
 	private val apiClient: DanmuApiClient = DanmuApiClient(),
 	private val matchStore: DanmakuMatchStore = DanmakuMatchStore(context),
+	private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
-	private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 	private var currentItemId: UUID? = null
 	private var loadJob: Job? = null
+	private var searchJob: Job? = null
+	private var commentsLoaded = false
 	private var activeDialog: AlertDialog? = null
 	private var currentMatch: DanmakuMatch? = null
 	private var manualMatchActive = false
@@ -49,7 +53,9 @@ class DanmakuController @JvmOverloads constructor(
 				currentItemId = item.id
 				currentMatch = null
 				manualMatchActive = false
-				view.setItems(emptyList())
+				loadJob?.cancel()
+				searchJob?.cancel()
+				showComments(emptyList(), loaded = false)
 				if (preferences[UserPreferences.danmakuEnabled]) loadCurrentItem()
 			}
 			view.postDelayed(this, PLAYBACK_SYNC_INTERVAL_MS)
@@ -65,13 +71,13 @@ class DanmakuController @JvmOverloads constructor(
 	fun toggle(): Boolean {
 		val enable = !preferences[UserPreferences.danmakuEnabled]
 		if (enable && preferences[UserPreferences.danmakuApiUrl].isBlank()) {
-			Toast.makeText(context, "请先在 设置 > 播放 > 弹幕 中填写弹幕源地址", Toast.LENGTH_LONG).show()
+			Toast.makeText(context, R.string.danmaku_api_required, Toast.LENGTH_LONG).show()
 			return false
 		}
 		preferences[UserPreferences.danmakuEnabled] = enable
 		view.visibility = if (enable) View.VISIBLE else View.GONE
-		if (enable) loadCurrentItem()
-		Toast.makeText(context, if (enable) "弹幕已开启" else "弹幕已关闭", Toast.LENGTH_SHORT).show()
+		if (enable && !commentsLoaded && loadJob?.isActive != true) loadCurrentItem()
+		Toast.makeText(context, if (enable) R.string.danmaku_turned_on else R.string.danmaku_turned_off, Toast.LENGTH_SHORT).show()
 		return enable
 	}
 
@@ -120,7 +126,7 @@ class DanmakuController @JvmOverloads constructor(
 		matchStore.remove(itemId)
 		manualMatchActive = false
 		currentMatch = null
-		view.setItems(emptyList())
+		showComments(emptyList(), loaded = false)
 		loadCurrentItem()
 		Toast.makeText(context, R.string.danmaku_auto_match_restored, Toast.LENGTH_SHORT).show()
 	}
@@ -130,7 +136,6 @@ class DanmakuController @JvmOverloads constructor(
 		activeDialog?.dismiss()
 		activeDialog = null
 		view.removeCallbacks(update)
-		loadJob?.cancel()
 		scope.cancel()
 		view.setItems(emptyList())
 	}
@@ -148,14 +153,16 @@ class DanmakuController @JvmOverloads constructor(
 				if (item.id == playbackController.currentlyPlayingItem?.id) {
 					currentMatch = match
 					manualMatchActive = savedMatch != null
-					view.setItems(comments)
-					Toast.makeText(context, "已加载 ${comments.size} 条弹幕", Toast.LENGTH_SHORT).show()
+					showComments(comments, loaded = true)
+					Toast.makeText(context, context.getString(R.string.danmaku_loaded, comments.size), Toast.LENGTH_SHORT).show()
 				}
+			} catch (error: CancellationException) {
+				throw error
 			} catch (error: Exception) {
 				Timber.w(error, "Unable to load danmaku")
 				if (item.id == playbackController.currentlyPlayingItem?.id) {
-					view.setItems(emptyList())
-					Toast.makeText(context, error.message ?: "弹幕加载失败", Toast.LENGTH_LONG).show()
+					showComments(emptyList(), loaded = false)
+					Toast.makeText(context, describe(error, R.string.danmaku_load_failed), Toast.LENGTH_LONG).show()
 				}
 			}
 		}
@@ -165,8 +172,8 @@ class DanmakuController @JvmOverloads constructor(
 		if (query.isBlank()) return
 		val apiUrl = preferences[UserPreferences.danmakuApiUrl]
 		Toast.makeText(context, R.string.danmaku_searching, Toast.LENGTH_SHORT).show()
-		loadJob?.cancel()
-		loadJob = scope.launch {
+		searchJob?.cancel()
+		searchJob = scope.launch {
 			try {
 				val candidates = apiClient.searchEpisodes(apiUrl, query)
 				if (candidates.isEmpty()) {
@@ -174,9 +181,11 @@ class DanmakuController @JvmOverloads constructor(
 				} else {
 					showAnimeCandidates(candidates)
 				}
+			} catch (error: CancellationException) {
+				throw error
 			} catch (error: Exception) {
 				Timber.w(error, "Unable to search danmaku episodes")
-				Toast.makeText(context, error.message ?: context.getString(R.string.danmaku_search_failed), Toast.LENGTH_LONG).show()
+				Toast.makeText(context, describe(error, R.string.danmaku_search_failed), Toast.LENGTH_LONG).show()
 			}
 		}
 	}
@@ -237,14 +246,27 @@ class DanmakuController @JvmOverloads constructor(
 					matchStore.set(item.id, match)
 					currentMatch = match
 					manualMatchActive = true
-					view.setItems(comments)
+					showComments(comments, loaded = true)
 					Toast.makeText(context, context.getString(R.string.danmaku_manual_match_loaded, comments.size), Toast.LENGTH_SHORT).show()
 				}
+			} catch (error: CancellationException) {
+				throw error
 			} catch (error: Exception) {
 				Timber.w(error, "Unable to load manually matched danmaku")
-				Toast.makeText(context, error.message ?: context.getString(R.string.danmaku_load_failed), Toast.LENGTH_LONG).show()
+				Toast.makeText(context, describe(error, R.string.danmaku_load_failed), Toast.LENGTH_LONG).show()
 			}
 		}
+	}
+
+	private fun showComments(comments: List<DanmakuItem>, loaded: Boolean) {
+		commentsLoaded = loaded
+		view.setItems(comments)
+	}
+
+	@Suppress("SpreadOperator")
+	private fun describe(error: Exception, @StringRes fallback: Int): String = when (error) {
+		is DanmakuApiException -> error.serverMessage ?: context.getString(error.messageRes, *error.formatArgs)
+		else -> error.message ?: context.getString(fallback)
 	}
 
 	private fun applyPreferences() {
@@ -252,11 +274,12 @@ class DanmakuController @JvmOverloads constructor(
 		view.opacityPercent = preferences[UserPreferences.danmakuOpacity]
 		view.displayAreaPercent = preferences[UserPreferences.danmakuDisplayArea]
 		view.speed = preferences[UserPreferences.danmakuSpeed]
+		view.allowOverlap = preferences[UserPreferences.danmakuAllowOverlap]
 		view.timeOffsetMs = preferences[UserPreferences.danmakuTimeOffset]
 	}
 
 	private companion object {
-		const val PLAYBACK_SYNC_INTERVAL_MS = 250L
+		const val PLAYBACK_SYNC_INTERVAL_MS = 100L
 		const val DIALOG_INPUT_PADDING_DP = 24
 	}
 }

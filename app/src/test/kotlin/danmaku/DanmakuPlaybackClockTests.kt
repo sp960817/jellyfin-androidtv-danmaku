@@ -35,6 +35,13 @@ class DanmakuPlaybackClockTests : StringSpec({
 		clock.positionAt(1_500) shouldBe 5_100
 	}
 
+	"does not step back when a frame started just before playback resumed" {
+		val clock = DanmakuPlaybackClock()
+		clock.sync(positionMs = 5_000, isPlaying = false, playbackSpeed = 1f, nowUptimeMs = 1_000)
+		clock.sync(positionMs = 5_000, isPlaying = true, playbackSpeed = 1f, nowUptimeMs = 1_400)
+		clock.positionAt(1_390) shouldBe 5_000
+	}
+
 	"snaps when the player seeks" {
 		val clock = DanmakuPlaybackClock()
 		clock.sync(positionMs = 1_000, isPlaying = true, playbackSpeed = 1f, nowUptimeMs = 0)

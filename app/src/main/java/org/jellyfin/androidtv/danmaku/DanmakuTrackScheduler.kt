@@ -16,6 +16,8 @@ internal data class DanmakuTrackInput(
  * otherwise steady scrolling traffic occupies every row and no fixed comment is
  * ever shown. Comments that cannot be placed without overlap get track -1.
  *
+ * With [allowOverlap] scrolling comments ignore fixed ones, which shows more of them.
+ *
  * [items] must be sorted by time.
  */
 internal fun assignDanmakuTracks(
@@ -25,6 +27,7 @@ internal fun assignDanmakuTracks(
 	fixedDurationMs: Long,
 	gapPx: Float,
 	viewportWidthPx: Float,
+	allowOverlap: Boolean = false,
 ): IntArray {
 	val rows = Array(trackCount.coerceAtLeast(1)) {
 		RowState(pixelsPerMs.coerceAtLeast(MIN_PIXELS_PER_MS), viewportWidthPx, fixedDurationMs, gapPx)
@@ -39,7 +42,7 @@ internal fun assignDanmakuTracks(
 	}
 	items.forEachIndexed { index, item ->
 		if (item.mode != MODE_TOP && item.mode != MODE_BOTTOM) {
-			tracks[index] = rows.indexOfFirst { row -> row.tryPlaceScrolling(item) }
+			tracks[index] = rows.indexOfFirst { row -> row.tryPlaceScrolling(item, allowOverlap) }
 		}
 	}
 	return tracks
@@ -65,16 +68,21 @@ private class RowState(
 		return true
 	}
 
-	fun tryPlaceScrolling(item: DanmakuTrackInput): Boolean {
+	fun tryPlaceScrolling(item: DanmakuTrackInput, allowOverlap: Boolean): Boolean {
 		if (item.timeMs < scrollReleaseMs) return false
+		if (!allowOverlap && hitsFixedItem(item)) return false
+		scrollReleaseMs = item.timeMs + ((item.widthPx + gapPx) / pixelsPerMs).toLong()
+		return true
+	}
+
+	private fun hitsFixedItem(item: DanmakuTrackInput): Boolean {
 		while (fixedItems.isNotEmpty() && fixedItems.first().timeMs + fixedDurationMs <= item.timeMs) fixedItems.removeFirst()
 		val leavesScreenMs = item.timeMs + (viewportWidthPx + item.widthPx) / pixelsPerMs
 		for (fixed in fixedItems) {
 			if (fixed.timeMs >= leavesScreenMs) break
-			if (collides(fixed, item)) return false
+			if (collides(fixed, item)) return true
 		}
-		scrollReleaseMs = item.timeMs + ((item.widthPx + gapPx) / pixelsPerMs).toLong()
-		return true
+		return false
 	}
 
 	private fun collides(fixed: DanmakuTrackInput, scroll: DanmakuTrackInput): Boolean {

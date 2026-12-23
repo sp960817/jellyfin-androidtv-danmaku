@@ -317,6 +317,8 @@ class UserPreferences(context: Context) : SharedPreferenceStore(
 
 		var danmakuTimeOffset = longPreference("danmaku_time_offset", 0)
 
+		var danmakuAllowOverlap = booleanPreference("danmaku_allow_overlap", false)
+
 		/**
 		 * Enable the use of software-based codecs.
 		 */

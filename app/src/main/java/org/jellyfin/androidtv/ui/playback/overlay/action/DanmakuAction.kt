@@ -50,6 +50,12 @@ class DanmakuAction(
 				fragment.clearManualDanmakuMatch()
 			}.apply { isEnabled = fragment.hasManualDanmakuMatch() }
 
+			val allowOverlap = preferences[UserPreferences.danmakuAllowOverlap]
+			item(context.getString(R.string.pref_danmaku_allow_overlap)) {
+				preferences[UserPreferences.danmakuAllowOverlap] = !allowOverlap
+				fragment.refreshDanmaku()
+			}.apply { isCheckable = true; isChecked = allowOverlap }
+
 			val displayArea = preferences[UserPreferences.danmakuDisplayArea]
 			subMenu("${context.getString(R.string.pref_danmaku_display_area)} · $displayArea%") {
 				listOf(25, 50, 75, 100).forEach { value ->

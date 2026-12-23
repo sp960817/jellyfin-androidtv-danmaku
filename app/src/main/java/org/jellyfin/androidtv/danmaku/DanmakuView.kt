@@ -3,60 +3,70 @@ package org.jellyfin.androidtv.danmaku
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.View
-import kotlin.math.ceil
-import kotlin.math.max
+import android.view.animation.AnimationUtils
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class DanmakuView @JvmOverloads constructor(
 	context: Context,
 	attrs: AttributeSet? = null,
 ) : View(context, attrs) {
-	private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-		typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-		style = Paint.Style.FILL
-	}
-	private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-		typeface = textPaint.typeface
-		style = Paint.Style.STROKE
-		strokeJoin = Paint.Join.ROUND
-		color = Color.BLACK
-	}
 	private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-	private val fontMetrics = Paint.FontMetrics()
 	private val playbackClock = DanmakuPlaybackClock()
-	private val widthCache = HashMap<String, Float>()
 	private val bitmapCache = object : LruCache<BitmapKey, Bitmap>(BITMAP_CACHE_KB) {
 		override fun sizeOf(key: BitmapKey, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
 	}
 
-	private data class PreparedItem(
-		val item: DanmakuItem,
+	private data class BitmapKey(val text: String, val color: Int, val textSizePx: Float)
+
+	private class LayoutRequest(
+		val items: List<DanmakuItem>,
 		val widthPx: Float,
-		val track: Int,
-		val lifetimeMs: Long,
+		val areaHeightPx: Float,
+		val textSizePx: Float,
+		val density: Float,
+		val speed: Float,
+		val allowOverlap: Boolean,
 	)
 
-	private data class BitmapKey(
-		val text: String,
-		val color: Int,
-		val textSizePx: Int,
-		val strokeWidthPx: Int,
+	/** Everything a frame needs, replaced as a whole so a frame never mixes old and new settings. */
+	private class RenderState(
+		val items: List<DanmakuItem>,
+		val widths: FloatArray,
+		val painter: DanmakuTextPainter,
+		val layout: DanmakuLayout,
+		val rowHeightPx: Float,
+		val areaHeightPx: Float,
+		val verticalPaddingPx: Float,
 	)
 
-	private var layoutDirty = true
+	private var scope: CoroutineScope? = null
+	private var layoutJob: Job? = null
+	private var prerenderJob: Job? = null
+	private var renderState: RenderState? = null
+	private var items: List<DanmakuItem> = emptyList()
 	private var playbackRunning = false
-	private var preparedItems: List<PreparedItem> = emptyList()
-	private var maximumLifetimeMs = FIXED_DURATION
-	private var cachedFontSizeSp = -1
+	private var lastDrawnPositionMs = Long.MIN_VALUE
 
 	var timeOffsetMs: Long = 0
+		set(value) {
+			if (field == value) return
+			field = value
+			invalidate()
+		}
+	var opacityPercent: Int = 90
 		set(value) {
 			if (field == value) return
 			field = value
@@ -66,207 +76,175 @@ class DanmakuView @JvmOverloads constructor(
 		set(value) {
 			if (field == value) return
 			field = value
-			markLayoutDirty()
-		}
-	var opacityPercent: Int = 90
-		set(value) {
-			if (field == value) return
-			field = value
-			invalidate()
+			scheduleLayout()
 		}
 	var displayAreaPercent: Int = 50
 		set(value) {
 			if (field == value) return
 			field = value
-			markLayoutDirty()
+			scheduleLayout()
 		}
 	var speed: Float = 1f
 		set(value) {
 			if (field == value) return
 			field = value
-			markLayoutDirty()
+			scheduleLayout()
 		}
-	private var items: List<DanmakuItem> = emptyList()
+	var allowOverlap: Boolean = false
+		set(value) {
+			if (field == value) return
+			field = value
+			scheduleLayout()
+		}
 
+	/** [value] must be sorted by time. */
 	fun setItems(value: List<DanmakuItem>) {
-		items = value.sortedBy(DanmakuItem::timeMs)
-		markLayoutDirty()
+		items = value
+		renderState = null
+		scheduleLayout()
+		invalidate()
 	}
 
 	fun syncPlayback(positionMs: Long, isPlaying: Boolean, playbackSpeed: Float) {
+		val now = SystemClock.uptimeMillis()
 		playbackRunning = isPlaying
-		playbackClock.sync(positionMs, isPlaying, playbackSpeed, SystemClock.uptimeMillis())
-		postInvalidateOnAnimation()
+		playbackClock.sync(positionMs, isPlaying, playbackSpeed, now)
+		val clockPositionMs = playbackClock.positionAt(now)
+		if (isPlaying || clockPositionMs != lastDrawnPositionMs) postInvalidateOnAnimation()
+		prerenderUpcoming(clockPositionMs + timeOffsetMs)
 	}
 
-	override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
-		super.onSizeChanged(width, height, oldWidth, oldHeight)
-		if (width != oldWidth || height != oldHeight) markLayoutDirty()
+	override fun onAttachedToWindow() {
+		super.onAttachedToWindow()
+		scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+		scheduleLayout()
 	}
 
 	override fun onDetachedFromWindow() {
+		scope?.cancel()
+		scope = null
 		bitmapCache.evictAll()
 		super.onDetachedFromWindow()
 	}
 
+	override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
+		super.onSizeChanged(width, height, oldWidth, oldHeight)
+		scheduleLayout()
+	}
+
 	override fun onDraw(canvas: Canvas) {
 		super.onDraw(canvas)
-		if (items.isEmpty() || width <= 0 || height <= 0) return
-		if (layoutDirty) prepareLayout()
+		// The frame's vsync time advances evenly, unlike the moment this method happens to run.
+		val positionMs = playbackClock.positionAt(AnimationUtils.currentAnimationTimeMillis())
+		lastDrawnPositionMs = positionMs
+		val state = renderState ?: return
 
-		val alpha = (opacityPercent.coerceIn(10, 100) * 255 / 100)
-		val density = resources.displayMetrics.density
-		val verticalPadding = density * VERTICAL_PADDING_DP
-		textPaint.getFontMetrics(fontMetrics)
-		val rowHeight = (-fontMetrics.ascent + fontMetrics.descent) + density * TRACK_VERTICAL_GAP_DP
-		val areaHeight = height * displayAreaPercent.coerceIn(20, 100) / 100f
-		val now = playbackClock.positionAt(SystemClock.uptimeMillis()) + timeOffsetMs
-		val pixelsPerMs = scrollingPixelsPerMs()
-		var index = lowerBound(now - maximumLifetimeMs)
-		bitmapPaint.alpha = alpha
+		bitmapPaint.alpha = opacityPercent.coerceIn(MIN_OPACITY_PERCENT, 100) * 255 / 100
 		val canvasState = canvas.save()
-		canvas.clipRect(0f, 0f, width.toFloat(), areaHeight)
-		while (index < preparedItems.size) {
-			val prepared = preparedItems[index++]
-			val item = prepared.item
-			if (item.timeMs > now) break
-			val ageMs = now - item.timeMs
-			if (ageMs !in 0..prepared.lifetimeMs) continue
-			val x = when (item.mode) {
-				MODE_TOP, MODE_BOTTOM -> (width - prepared.widthPx) / 2f
-				else -> width - ageMs * pixelsPerMs
-			}
-			if (x + prepared.widthPx < 0f || x > width) continue
-			val y = danmakuBaselineY(prepared.track, rowHeight, fontMetrics.ascent, verticalPadding)
-			drawComment(canvas, prepared, x, y)
+		canvas.clipRect(0f, 0f, width.toFloat(), state.areaHeightPx)
+		state.layout.forEachVisible(positionMs + timeOffsetMs) { comment, x ->
+			val baseline = danmakuBaselineY(comment.track, state.rowHeightPx, state.painter.ascent, state.verticalPaddingPx)
+			drawComment(canvas, state.painter, comment.item, x, baseline)
 		}
 		canvas.restoreToCount(canvasState)
 		if (playbackRunning) postInvalidateOnAnimation()
 	}
 
-	private fun drawComment(canvas: Canvas, prepared: PreparedItem, x: Float, baseline: Float) {
-		val item = prepared.item
-		val color = item.color or 0xFF000000.toInt()
-		val key = BitmapKey(
-			text = item.text,
-			color = color,
-			textSizePx = textPaint.textSize.toInt(),
-			strokeWidthPx = (strokePaint.strokeWidth * 10f).toInt(),
-		)
-		val bitmap = bitmapCache.get(key) ?: renderCommentBitmap(item.text, color, prepared.widthPx)?.also { rendered ->
-			bitmapCache.put(key, rendered)
+	private fun drawComment(canvas: Canvas, painter: DanmakuTextPainter, item: DanmakuItem, x: Float, baseline: Float) {
+		val bitmap = bitmapCache.get(bitmapKey(item, painter))
+		if (bitmap == null) {
+			painter.draw(canvas, item.text, item.opaqueColor, x, baseline, bitmapPaint.alpha)
+		} else {
+			val padding = painter.bitmapPaddingPx
+			canvas.drawBitmap(bitmap, x - padding, baseline + painter.ascent - padding, bitmapPaint)
 		}
-		if (bitmap != null) {
-			val pad = bitmapPadPx()
-			canvas.drawBitmap(bitmap, x - pad, baseline + fontMetrics.ascent - pad, bitmapPaint)
-			return
-		}
-		val alpha = bitmapPaint.alpha
-		textPaint.color = Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
-		strokePaint.alpha = alpha
-		canvas.drawText(item.text, x, baseline, strokePaint)
-		canvas.drawText(item.text, x, baseline, textPaint)
 	}
 
-	private fun renderCommentBitmap(text: String, color: Int, textWidthPx: Float): Bitmap? {
-		val pad = bitmapPadPx()
-		val widthPx = ceil(textWidthPx + pad * 2f).toInt().coerceAtLeast(1)
-		// Bitmaps wider than the GPU texture limit are silently not drawn; draw such text directly.
-		if (widthPx > MAX_BITMAP_WIDTH_PX) return null
-		val heightPx = ceil(-fontMetrics.ascent + fontMetrics.descent + pad * 2f).toInt().coerceAtLeast(1)
-		return runCatching {
-			val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
-			val bitmapCanvas = Canvas(bitmap)
-			val baseline = pad - fontMetrics.ascent
-			strokePaint.alpha = 255
-			textPaint.color = color
-			bitmapCanvas.drawText(text, pad.toFloat(), baseline, strokePaint)
-			bitmapCanvas.drawText(text, pad.toFloat(), baseline, textPaint)
-			bitmap
-		}.getOrNull()
-	}
-
-	private fun bitmapPadPx(): Int = ceil(strokePaint.strokeWidth).toInt() + 1
-
-	private fun prepareLayout() {
-		layoutDirty = false
-		val fontSize = fontSizeSp.coerceIn(12, 48)
-		if (cachedFontSizeSp != fontSize) {
-			widthCache.clear()
-			bitmapCache.evictAll()
-			cachedFontSizeSp = fontSize
+	/** Rasterizes comments shortly before they appear, so frames only have to copy bitmaps. */
+	private fun prerenderUpcoming(timeMs: Long) {
+		if (!isShown || prerenderJob?.isActive == true) return
+		val state = renderState ?: return
+		val pending = state.layout.startingWithin(timeMs, timeMs + PRERENDER_AHEAD_MS).filter { comment ->
+			// Bitmaps wider than the GPU texture limit are silently not drawn; such text is drawn directly.
+			comment.widthPx <= MAX_BITMAP_TEXT_WIDTH_PX && bitmapCache.get(bitmapKey(comment.item, state.painter)) == null
 		}
-		val textSize = TypedValue.applyDimension(
-			TypedValue.COMPLEX_UNIT_SP,
-			fontSize.toFloat(),
-			resources.displayMetrics,
-		)
-		textPaint.textSize = textSize
-		strokePaint.textSize = textSize
-		strokePaint.strokeWidth = max(resources.displayMetrics.density * 2f, textSize * 0.08f)
-		textPaint.getFontMetrics(fontMetrics)
-		val density = resources.displayMetrics.density
-		val verticalPadding = density * VERTICAL_PADDING_DP
-		val rowHeight = (-fontMetrics.ascent + fontMetrics.descent) + density * TRACK_VERTICAL_GAP_DP
-		val areaHeight = height * displayAreaPercent.coerceIn(20, 100) / 100f
-		val usableHeight = (areaHeight - verticalPadding * 2f).coerceAtLeast(rowHeight)
-		val trackCount = (usableHeight / rowHeight).toInt().coerceAtLeast(1)
-		val pixelsPerMs = scrollingPixelsPerMs()
-		val gapPx = density * TRACK_HORIZONTAL_GAP_DP
-		val widths = FloatArray(items.size) { index ->
-			widthCache.getOrPut(items[index].text) { textPaint.measureText(items[index].text) }
-		}
-		val tracks = assignDanmakuTracks(
-			items = items.mapIndexed { index, item -> DanmakuTrackInput(item.timeMs, item.mode, widths[index]) },
-			trackCount = trackCount,
-			pixelsPerMs = pixelsPerMs,
-			fixedDurationMs = FIXED_DURATION,
-			gapPx = gapPx,
-			viewportWidthPx = width.toFloat(),
-		)
-		preparedItems = items.mapIndexedNotNull { index, item ->
-			tracks[index].takeIf { track -> track >= 0 }?.let { track ->
-				val lifetimeMs = if (item.mode == MODE_TOP || item.mode == MODE_BOTTOM) {
-					FIXED_DURATION
-				} else {
-					((width + widths[index]) / pixelsPerMs).toLong()
-				}
-				PreparedItem(item, widths[index], track, lifetimeMs)
+		if (pending.isEmpty()) return
+		prerenderJob = scope?.launch(Dispatchers.Default) {
+			val painter = state.painter.copy()
+			for (comment in pending) {
+				ensureActive()
+				val item = comment.item
+				val bitmap = runCatching { painter.renderBitmap(item.text, item.opaqueColor, comment.widthPx) }.getOrNull() ?: break
+				bitmapCache.put(bitmapKey(item, painter), bitmap)
 			}
 		}
-		maximumLifetimeMs = max(
-			FIXED_DURATION,
-			preparedItems.maxOfOrNull(PreparedItem::lifetimeMs) ?: 0L,
-		)
 	}
 
-	private fun scrollingPixelsPerMs(): Float {
-		val screenTraversalMs = BASE_SCREEN_TRAVERSAL_MS / speed.coerceIn(0.5f, 2f)
-		return width.coerceAtLeast(1) / screenTraversalMs
-	}
+	private fun bitmapKey(item: DanmakuItem, painter: DanmakuTextPainter) =
+		BitmapKey(item.text, item.opaqueColor, painter.textSizePx)
 
-	private fun lowerBound(timeMs: Long): Int {
-		var low = 0
-		var high = preparedItems.size
-		while (low < high) {
-			val middle = (low + high) ushr 1
-			if (preparedItems[middle].item.timeMs < timeMs) low = middle + 1 else high = middle
+	/** Measuring and placing a whole episode is too slow for a frame, so the old layout stays until the new one is ready. */
+	private fun scheduleLayout() {
+		layoutJob?.cancel()
+		layoutJob = scope?.launch {
+			if (items.isEmpty() || width <= 0 || height <= 0) return@launch
+			val metrics = resources.displayMetrics
+			val request = LayoutRequest(
+				items = items,
+				widthPx = width.toFloat(),
+				areaHeightPx = height * displayAreaPercent.coerceIn(MIN_AREA_PERCENT, 100) / 100f,
+				textSizePx = TypedValue.applyDimension(
+					TypedValue.COMPLEX_UNIT_SP,
+					fontSizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP).toFloat(),
+					metrics,
+				),
+				density = metrics.density,
+				speed = speed,
+				allowOverlap = allowOverlap,
+			)
+			val previous = renderState
+			renderState = withContext(Dispatchers.Default) {
+				val painter = DanmakuTextPainter(request.textSizePx, request.density)
+				val widths = previous?.widths?.takeIf {
+					previous.items === request.items && previous.painter.textSizePx == request.textSizePx
+				} ?: FloatArray(request.items.size) { index ->
+					ensureActive()
+					painter.measure(request.items[index].text)
+				}
+				buildRenderState(request, painter, widths)
+			}
+			invalidate()
 		}
-		return low
 	}
 
-	private fun markLayoutDirty() {
-		layoutDirty = true
-		invalidate()
+	private fun buildRenderState(request: LayoutRequest, painter: DanmakuTextPainter, widths: FloatArray): RenderState {
+		val verticalPaddingPx = request.density * VERTICAL_PADDING_DP
+		val rowHeightPx = painter.descent - painter.ascent + request.density * TRACK_VERTICAL_GAP_DP
+		val layout = buildDanmakuLayout(
+			items = request.items,
+			widths = widths,
+			trackCount = ((request.areaHeightPx - verticalPaddingPx * 2f) / rowHeightPx).toInt().coerceAtLeast(1),
+			viewportWidthPx = request.widthPx,
+			speed = request.speed,
+			gapPx = request.density * TRACK_HORIZONTAL_GAP_DP,
+			allowOverlap = request.allowOverlap,
+		)
+		return RenderState(request.items, widths, painter, layout, rowHeightPx, request.areaHeightPx, verticalPaddingPx)
 	}
 
-	companion object {
-		private const val FIXED_DURATION = 4_000L
-		private const val BASE_SCREEN_TRAVERSAL_MS = 8_000f
-		private const val TRACK_VERTICAL_GAP_DP = 4f
-		private const val TRACK_HORIZONTAL_GAP_DP = 24f
-		private const val VERTICAL_PADDING_DP = 6f
-		private const val BITMAP_CACHE_KB = 12 * 1024
-		private const val MAX_BITMAP_WIDTH_PX = 2048
+	private val DanmakuItem.opaqueColor get() = color or OPAQUE_BLACK
+
+	private companion object {
+		const val OPAQUE_BLACK = 0xFF000000.toInt()
+		const val MIN_OPACITY_PERCENT = 10
+		const val MIN_AREA_PERCENT = 20
+		const val MIN_FONT_SIZE_SP = 12
+		const val MAX_FONT_SIZE_SP = 48
+		const val TRACK_VERTICAL_GAP_DP = 4f
+		const val TRACK_HORIZONTAL_GAP_DP = 24f
+		const val VERTICAL_PADDING_DP = 6f
+		const val BITMAP_CACHE_KB = 12 * 1024
+		const val MAX_BITMAP_TEXT_WIDTH_PX = 2_000f
+		const val PRERENDER_AHEAD_MS = 2_000L
 	}
 }

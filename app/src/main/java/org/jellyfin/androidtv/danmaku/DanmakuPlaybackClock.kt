@@ -14,6 +14,7 @@ import kotlin.math.abs
 internal class DanmakuPlaybackClock {
 	private var anchorPositionMs = 0L
 	private var anchorUptimeMs = 0L
+	private var discontinuityUptimeMs = Long.MIN_VALUE
 	private var rate = 1f
 	private var running = false
 	private var hasAnchor = false
@@ -23,6 +24,7 @@ internal class DanmakuPlaybackClock {
 		val predictedPositionMs = positionAt(nowUptimeMs)
 		val driftMs = positionMs - predictedPositionMs
 		val seeked = !hasAnchor || abs(driftMs) >= SEEK_DISCONTINUITY_MS
+		if (seeked || isPlaying != running) discontinuityUptimeMs = nowUptimeMs
 		anchorPositionMs = if (seeked) positionMs else predictedPositionMs
 		anchorUptimeMs = nowUptimeMs
 		rate = if (seeked || abs(driftMs) < DRIFT_TOLERANCE_MS) {
@@ -36,7 +38,9 @@ internal class DanmakuPlaybackClock {
 
 	fun positionAt(nowUptimeMs: Long): Long {
 		if (!running) return anchorPositionMs
-		return anchorPositionMs + ((nowUptimeMs - anchorUptimeMs) * rate).toLong()
+		// A frame's vsync time can precede the sample that resumed playback.
+		val uptimeMs = nowUptimeMs.coerceAtLeast(discontinuityUptimeMs)
+		return anchorPositionMs + ((uptimeMs - anchorUptimeMs) * rate).toLong()
 	}
 
 	private companion object {

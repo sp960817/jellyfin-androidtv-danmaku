@@ -34,9 +34,6 @@ class DanmakuView @JvmOverloads constructor(
 	private val widthCache = HashMap<String, Float>()
 	private val bitmapCache = object : LruCache<BitmapKey, Bitmap>(BITMAP_CACHE_KB) {
 		override fun sizeOf(key: BitmapKey, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
-		override fun entryRemoved(evicted: Boolean, key: BitmapKey, oldValue: Bitmap, newValue: Bitmap?) {
-			if (oldValue !== newValue && !oldValue.isRecycled) oldValue.recycle()
-		}
 	}
 
 	private data class PreparedItem(
@@ -91,10 +88,6 @@ class DanmakuView @JvmOverloads constructor(
 		}
 	private var items: List<DanmakuItem> = emptyList()
 
-	init {
-		setLayerType(LAYER_TYPE_HARDWARE, null)
-	}
-
 	fun setItems(value: List<DanmakuItem>) {
 		items = value.sortedBy(DanmakuItem::timeMs)
 		markLayoutDirty()
@@ -144,22 +137,15 @@ class DanmakuView @JvmOverloads constructor(
 				else -> width - ageMs * pixelsPerMs
 			}
 			if (x + prepared.widthPx < 0f || x > width) continue
-			val y = danmakuBaselineY(
-				mode = item.mode,
-				track = prepared.track,
-				rowHeight = rowHeight,
-				areaHeight = areaHeight,
-				ascent = fontMetrics.ascent,
-				descent = fontMetrics.descent,
-				verticalPaddingPx = verticalPadding,
-			)
-			drawComment(canvas, item, x, y)
+			val y = danmakuBaselineY(prepared.track, rowHeight, fontMetrics.ascent, verticalPadding)
+			drawComment(canvas, prepared, x, y)
 		}
 		canvas.restoreToCount(canvasState)
 		if (playbackRunning) postInvalidateOnAnimation()
 	}
 
-	private fun drawComment(canvas: Canvas, item: DanmakuItem, x: Float, baseline: Float) {
+	private fun drawComment(canvas: Canvas, prepared: PreparedItem, x: Float, baseline: Float) {
+		val item = prepared.item
 		val color = item.color or 0xFF000000.toInt()
 		val key = BitmapKey(
 			text = item.text,
@@ -167,7 +153,7 @@ class DanmakuView @JvmOverloads constructor(
 			textSizePx = textPaint.textSize.toInt(),
 			strokeWidthPx = (strokePaint.strokeWidth * 10f).toInt(),
 		)
-		val bitmap = bitmapCache.get(key) ?: renderCommentBitmap(item.text, color)?.also { rendered ->
+		val bitmap = bitmapCache.get(key) ?: renderCommentBitmap(item.text, color, prepared.widthPx)?.also { rendered ->
 			bitmapCache.put(key, rendered)
 		}
 		if (bitmap != null) {
@@ -182,9 +168,11 @@ class DanmakuView @JvmOverloads constructor(
 		canvas.drawText(item.text, x, baseline, textPaint)
 	}
 
-	private fun renderCommentBitmap(text: String, color: Int): Bitmap? {
+	private fun renderCommentBitmap(text: String, color: Int, textWidthPx: Float): Bitmap? {
 		val pad = bitmapPadPx()
-		val widthPx = ceil(textPaint.measureText(text) + pad * 2f).toInt().coerceAtLeast(1)
+		val widthPx = ceil(textWidthPx + pad * 2f).toInt().coerceAtLeast(1)
+		// Bitmaps wider than the GPU texture limit are silently not drawn; draw such text directly.
+		if (widthPx > MAX_BITMAP_WIDTH_PX) return null
 		val heightPx = ceil(-fontMetrics.ascent + fontMetrics.descent + pad * 2f).toInt().coerceAtLeast(1)
 		return runCatching {
 			val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
@@ -275,9 +263,10 @@ class DanmakuView @JvmOverloads constructor(
 	companion object {
 		private const val FIXED_DURATION = 4_000L
 		private const val BASE_SCREEN_TRAVERSAL_MS = 8_000f
-		private const val TRACK_VERTICAL_GAP_DP = 8f
+		private const val TRACK_VERTICAL_GAP_DP = 4f
 		private const val TRACK_HORIZONTAL_GAP_DP = 24f
 		private const val VERTICAL_PADDING_DP = 6f
 		private const val BITMAP_CACHE_KB = 12 * 1024
+		private const val MAX_BITMAP_WIDTH_PX = 2048
 	}
 }

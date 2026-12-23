@@ -256,7 +256,7 @@ class DanmakuController @JvmOverloads constructor(
 	}
 
 	private companion object {
-		const val PLAYBACK_SYNC_INTERVAL_MS = 250L
+		const val PLAYBACK_SYNC_INTERVAL_MS = 100L
 		const val DIALOG_INPUT_PADDING_DP = 24
 	}
 }

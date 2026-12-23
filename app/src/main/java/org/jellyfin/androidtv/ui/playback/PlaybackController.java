@@ -1345,8 +1345,11 @@ public class PlaybackController implements PlaybackControllerNotifiable {
     public long getRealtimeCurrentPosition() {
         // mCurrentPosition is refreshed by the playback progress callback and can be
         // noticeably behind between callbacks. Overlays that animate against media
-        // time need the live ExoPlayer position instead.
-        return isPlaying() && hasInitializedVideoManager() ? mVideoManager.getCurrentPosition() : getCurrentPosition();
+        // time need the live ExoPlayer position instead. During pause, buffering and
+        // seeks the video manager still holds the last rendered position.
+        if (!isPlaying() && mSeekPosition != -1) return mSeekPosition;
+        if (hasInitializedVideoManager()) return mVideoManager.getCurrentPosition();
+        return getCurrentPosition();
     }
 
     public boolean isPaused() {

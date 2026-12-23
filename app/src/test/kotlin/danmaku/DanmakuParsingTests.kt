@@ -52,10 +52,11 @@ class DanmakuParsingTests : StringSpec({
 				DanmakuTrackInput(timeMs = 0, mode = 1, widthPx = 100f),
 				DanmakuTrackInput(timeMs = 1_300, mode = 1, widthPx = 100f),
 			),
-			trackCount = 2,
+			trackCount = 1,
 			pixelsPerMs = 0.1f,
 			fixedDurationMs = 4_000,
 			gapPx = 20f,
+			viewportWidthPx = 1_920f,
 		)
 		tracks.toList() shouldBe listOf(0, 0)
 	}
@@ -72,6 +73,7 @@ class DanmakuParsingTests : StringSpec({
 			pixelsPerMs = 0.1f,
 			fixedDurationMs = 4_000,
 			gapPx = 20f,
+			viewportWidthPx = 1_920f,
 		)
 		tracks.toList() shouldBe listOf(0, 1, -1, 0)
 	}

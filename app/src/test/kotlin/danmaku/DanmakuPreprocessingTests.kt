@@ -5,7 +5,6 @@ import io.kotest.matchers.shouldBe
 import org.jellyfin.androidtv.danmaku.DanmakuItem
 import org.jellyfin.androidtv.danmaku.danmakuOutlineColor
 import org.jellyfin.androidtv.danmaku.mergeRepeatedDanmaku
-import org.jellyfin.androidtv.danmaku.parseDanmakuComments
 
 class DanmakuPreprocessingTests : StringSpec({
 	fun item(timeMs: Long, text: String) = DanmakuItem(timeMs, mode = 1, color = 0xFFFFFF, text = text)

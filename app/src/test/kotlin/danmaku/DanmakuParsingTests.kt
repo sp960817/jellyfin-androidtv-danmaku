@@ -3,12 +3,18 @@ package danmaku
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.jellyfin.androidtv.danmaku.danmakuFileName
 import org.jellyfin.androidtv.danmaku.assignDanmakuTracks
 import org.jellyfin.androidtv.danmaku.DanmakuTrackInput
 import org.jellyfin.androidtv.danmaku.normalizeDanmuApiBaseUrl
 import org.jellyfin.androidtv.danmaku.parseDanmakuComments
 import org.jellyfin.androidtv.danmaku.parseDanmakuEpisodeSearch
+
+internal fun parseDanmakuComments(response: String) = parseDanmakuComments(Json.parseToJsonElement(response).jsonObject)
+
+private fun parseDanmakuEpisodeSearch(response: String) = parseDanmakuEpisodeSearch(Json.parseToJsonElement(response).jsonObject)
 
 class DanmakuParsingTests : StringSpec({
 	"normalizes root and token API addresses" {
@@ -35,6 +41,28 @@ class DanmakuParsingTests : StringSpec({
 	"uses one title contract for automatic episode matching" {
 		danmakuFileName("武林外传", 1, 2) shouldBe "武林外传 S01E02"
 		danmakuFileName("流浪地球", null, null) shouldBe "流浪地球"
+	}
+
+	"ignores malformed comments without losing good neighbours or accepting non-finite times" {
+		val comments = parseDanmakuComments(
+			"""{"comments":[
+				{"p":"1,1,42,x","m":"first"},
+				{"p":"NaN,1,0,x","m":"invalid time"},
+				{"p":"Infinity,1,0,x","m":"invalid time"},
+				{"p":"3,1,42,x","m":{"bad":true}},
+				{"p":[],"progress":4000,"content":"second"},
+				{"progress":5000,"content":123},
+				{"p":"6, 8, 42,x","m":"script"}
+			]}"""
+		)
+		comments.map { it.text } shouldBe listOf("first", "second")
+	}
+
+	"keeps valid episode search results when one entry has an invalid type" {
+		val results = parseDanmakuEpisodeSearch(
+			"""{"animes":[{"animeTitle":[]},{"animeTitle":"ok","episodes":[{"episodeId":{}},{"episodeId":"12"}]}]}"""
+		)
+		results.single().episodes.single().episodeId shouldBe 12L
 	}
 
 	"parses manual program and episode search candidates" {

@@ -1,5 +1,7 @@
 package org.jellyfin.androidtv.danmaku
 
+import kotlin.math.ceil
+
 internal data class DanmakuTrackInput(
 	val timeMs: Long,
 	val mode: Int,
@@ -71,7 +73,7 @@ private class RowState(
 	fun tryPlaceScrolling(item: DanmakuTrackInput, allowOverlap: Boolean): Boolean {
 		if (item.timeMs < scrollReleaseMs) return false
 		if (!allowOverlap && hitsFixedItem(item)) return false
-		scrollReleaseMs = item.timeMs + ((item.widthPx + gapPx) / pixelsPerMs).toLong()
+		scrollReleaseMs = item.timeMs + ceil((item.widthPx + gapPx) / pixelsPerMs).toLong()
 		return true
 	}
 

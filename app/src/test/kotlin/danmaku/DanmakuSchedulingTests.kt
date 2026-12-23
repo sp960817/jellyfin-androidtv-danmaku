@@ -10,6 +10,11 @@ import org.jellyfin.androidtv.danmaku.danmakuBaselineY
 import kotlin.random.Random
 
 class DanmakuSchedulingTests : StringSpec({
+	"rounds fractional row release times up to preserve the full gap" {
+		val items = listOf(0L, 333L, 334L).map { DanmakuTrackInput(it, 1, 80f) }
+		assignDanmakuTracks(items, 1, 0.3f, 4_000, 20f, 1_920f).toList() shouldBe listOf(0, -1, 0)
+	}
+
 	"spreads simultaneous scrolling comments across idle tracks" {
 		val tracks = assignDanmakuTracks(
 			items = listOf(

@@ -16,8 +16,8 @@ class DanmakuMatchStore(context: Context) {
 	private val json = Json { ignoreUnknownKeys = true }
 
 	fun get(itemId: UUID): DanmakuMatch? {
-		val value = preferences.getString(itemId.toString(), null) ?: return null
 		return runCatching {
+			val value = preferences.getString(itemId.toString(), null) ?: return null
 			val root = json.parseToJsonElement(value).jsonObject
 			DanmakuMatch(
 				episodeId = root["episodeId"]?.jsonPrimitive?.longOrNull ?: return null,
@@ -25,7 +25,7 @@ class DanmakuMatchStore(context: Context) {
 				episodeTitle = root["episodeTitle"]?.jsonPrimitive?.contentOrNull.orEmpty(),
 			)
 		}.onFailure { error ->
-			Timber.w(error, "Unable to read saved danmaku match")
+			Timber.w("Unable to read saved danmaku match (%s)", error.javaClass.simpleName)
 		}.getOrNull()
 	}
 

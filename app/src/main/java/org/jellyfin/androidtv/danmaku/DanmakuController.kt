@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.EditText
 import android.widget.Toast
 import androidx.annotation.StringRes
+import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.jellyfin.androidtv.R
 import org.jellyfin.androidtv.preference.UserPreferences
@@ -29,7 +32,10 @@ class DanmakuController @JvmOverloads constructor(
 	private val matchStore: DanmakuMatchStore = DanmakuMatchStore(context),
 	private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
-	private var currentItemId: UUID? = null
+	private class Target(val itemId: UUID, val apiUrl: String)
+
+	private var target: Target? = null
+	private var wasEnabled = false
 	private var loadJob: Job? = null
 	private var searchJob: Job? = null
 	private var commentsLoaded = false
@@ -41,29 +47,51 @@ class DanmakuController @JvmOverloads constructor(
 	private val update = object : Runnable {
 		override fun run() {
 			if (released) return
-			view.syncPlayback(
-				positionMs = playbackController.realtimeCurrentPosition,
-				isPlaying = playbackController.isPlaying,
-				playbackSpeed = playbackController.playbackSpeed,
-			)
-			view.visibility = if (preferences[UserPreferences.danmakuEnabled]) View.VISIBLE else View.GONE
-			applyPreferences()
-			val item = playbackController.currentlyPlayingItem
-			if (item?.id != null && item.id != currentItemId) {
-				currentItemId = item.id
-				currentMatch = null
-				manualMatchActive = false
-				loadJob?.cancel()
-				searchJob?.cancel()
-				showComments(emptyList(), loaded = false)
-				if (preferences[UserPreferences.danmakuEnabled]) loadCurrentItem()
-			}
-			view.postDelayed(this, PLAYBACK_SYNC_INTERVAL_MS)
+			val enabled = preferences[UserPreferences.danmakuEnabled]
+			syncTarget(enabled)
+			if (enabled && commentsLoaded) syncPlayback()
+			view.postDelayed(this, if (enabled) PLAYBACK_SYNC_INTERVAL_MS else DISABLED_INTERVAL_MS)
 		}
 	}
 
+	private fun syncPlayback() = view.syncPlayback(
+		positionMs = playbackController.realtimeCurrentPosition,
+		isPlaying = playbackController.isPlaying,
+		playbackSpeed = playbackController.playbackSpeed,
+	)
+
+	// Invalidate dialogs and requests together, including when the queue becomes empty.
+	private fun syncTarget(enabled: Boolean) {
+		val itemId = playbackController.currentlyPlayingItem?.id
+		val apiUrl = preferences[UserPreferences.danmakuApiUrl]
+		val changed = target?.itemId != itemId || (itemId != null && target?.apiUrl != apiUrl)
+		if (changed) {
+			loadJob?.cancel()
+			cancelSearch()
+			target = itemId?.let { Target(it, apiUrl) }
+			currentMatch = null
+			manualMatchActive = false
+			showComments(emptyList(), loaded = false)
+		}
+		view.visibility = if (enabled) View.VISIBLE else View.GONE
+		if (enabled && (changed || !wasEnabled)) {
+			applyPreferences()
+			if (!commentsLoaded && loadJob?.isActive != true) loadCurrentItem()
+		}
+		wasEnabled = enabled
+	}
+
+	private fun isCurrent(request: Target): Boolean =
+		!released && target === request && request.itemId == playbackController.currentlyPlayingItem?.id &&
+			request.apiUrl == preferences[UserPreferences.danmakuApiUrl]
+
+	private fun cancelSearch() {
+		searchJob?.cancel()
+		activeDialog?.dismiss()
+		activeDialog = null
+	}
+
 	fun start() {
-		applyPreferences()
 		view.removeCallbacks(update)
 		view.post(update)
 	}
@@ -75,8 +103,10 @@ class DanmakuController @JvmOverloads constructor(
 			return false
 		}
 		preferences[UserPreferences.danmakuEnabled] = enable
-		view.visibility = if (enable) View.VISIBLE else View.GONE
-		if (enable && !commentsLoaded && loadJob?.isActive != true) loadCurrentItem()
+		syncTarget(enable)
+		// Do not wait for the slower disabled poll before resuming playback.
+		view.removeCallbacks(update)
+		view.post(update)
 		Toast.makeText(context, if (enable) R.string.danmaku_turned_on else R.string.danmaku_turned_off, Toast.LENGTH_SHORT).show()
 		return enable
 	}
@@ -88,18 +118,21 @@ class DanmakuController @JvmOverloads constructor(
 
 	fun getCurrentMatchLabel(): String = currentMatch?.let { match ->
 		listOf(match.animeTitle, match.episodeTitle).filter(String::isNotBlank).joinToString(" · ")
-	}.orEmpty().ifBlank { context.getString(R.string.danmaku_match_pending) }
+	}.orEmpty().ifBlank {
+		context.getString(if (loadJob?.isActive == true) R.string.danmaku_match_pending else R.string.danmaku_unmatched)
+	}
 
 	fun hasManualMatch(): Boolean = manualMatchActive
 
 	fun showManualSearch() {
+		syncTarget(preferences[UserPreferences.danmakuEnabled])
+		val request = target ?: return
 		val item = playbackController.currentlyPlayingItem ?: return
-		val apiUrl = preferences[UserPreferences.danmakuApiUrl]
-		if (apiUrl.isBlank()) {
+		if (request.apiUrl.isBlank()) {
 			Toast.makeText(context, R.string.danmaku_api_required, Toast.LENGTH_LONG).show()
 			return
 		}
-		activeDialog?.dismiss()
+		cancelSearch()
 		val input = EditText(context).apply {
 			setText(item.seriesName ?: item.name.orEmpty())
 			setSelectAllOnFocus(true)
@@ -113,7 +146,7 @@ class DanmakuController @JvmOverloads constructor(
 			.setMessage(R.string.danmaku_manual_search_hint)
 			.setView(input)
 			.setNegativeButton(android.R.string.cancel, null)
-			.setPositiveButton(R.string.danmaku_search) { _, _ -> searchManualMatches(input.text.toString()) }
+			.setPositiveButton(R.string.danmaku_search) { _, _ -> searchManualMatches(request, input.text.toString()) }
 			.create()
 			.apply {
 				setOnDismissListener { if (activeDialog === this) activeDialog = null }
@@ -122,8 +155,10 @@ class DanmakuController @JvmOverloads constructor(
 	}
 
 	fun clearManualMatch() {
-		val itemId = playbackController.currentlyPlayingItem?.id ?: return
-		matchStore.remove(itemId)
+		val request = target ?: return
+		if (!isCurrent(request)) return
+		cancelSearch()
+		matchStore.remove(request.itemId)
 		manualMatchActive = false
 		currentMatch = null
 		showComments(emptyList(), loaded = false)
@@ -133,64 +168,79 @@ class DanmakuController @JvmOverloads constructor(
 
 	fun release() {
 		released = true
-		activeDialog?.dismiss()
-		activeDialog = null
+		cancelSearch()
 		view.removeCallbacks(update)
 		scope.cancel()
 		view.setItems(emptyList())
 	}
 
-	private fun loadCurrentItem() {
-		val item = playbackController.currentlyPlayingItem ?: return
-		val apiUrl = preferences[UserPreferences.danmakuApiUrl]
-		if (apiUrl.isBlank()) return
-		loadJob?.cancel()
-		loadJob = scope.launch {
-			try {
-				val savedMatch = matchStore.get(item.id)
-				val match = savedMatch ?: apiClient.match(apiUrl, item.toDanmakuFileName())
-				val comments = apiClient.comments(apiUrl, match.episodeId)
-				if (item.id == playbackController.currentlyPlayingItem?.id) {
-					currentMatch = match
-					manualMatchActive = savedMatch != null
-					showComments(comments, loaded = true)
-					Toast.makeText(context, context.getString(R.string.danmaku_loaded, comments.size), Toast.LENGTH_SHORT).show()
-				}
-			} catch (error: CancellationException) {
-				throw error
-			} catch (error: Exception) {
-				Timber.w(error, "Unable to load danmaku")
-				if (item.id == playbackController.currentlyPlayingItem?.id) {
-					showComments(emptyList(), loaded = false)
-					Toast.makeText(context, describe(error, R.string.danmaku_load_failed), Toast.LENGTH_LONG).show()
-				}
-			}
+	// Unlike a cancelled suspension, a late network error can arrive as an ordinary IOException.
+	private suspend fun Target.ensureCurrent() {
+		currentCoroutineContext().ensureActive()
+		if (!isCurrent(this)) throw CancellationException("Danmaku target changed")
+	}
+
+	private fun launchRequest(request: Target, @StringRes fallback: Int, action: suspend () -> Unit) = scope.launch {
+		try {
+			action()
+		} catch (error: IOException) {
+			reportError(request, error, fallback)
+		} catch (error: IllegalArgumentException) {
+			// Includes malformed JSON and malformed addresses such as an out-of-range port.
+			reportError(request, error, fallback)
+		} catch (error: SecurityException) {
+			reportError(request, error, fallback)
 		}
 	}
 
-	private fun searchManualMatches(query: String) {
-		if (query.isBlank()) return
-		val apiUrl = preferences[UserPreferences.danmakuApiUrl]
+	private suspend fun reportError(request: Target, error: Exception, @StringRes fallback: Int) {
+		request.ensureCurrent()
+		// Exception messages may include the full source URL.
+		Timber.w("Danmaku request failed (%s)", error.javaClass.simpleName)
+		Toast.makeText(context, describe(error, fallback), Toast.LENGTH_LONG).show()
+	}
+
+	private fun loadCurrentItem(selection: DanmakuMatch? = null) {
+		val request = target ?: return
+		val item = playbackController.currentlyPlayingItem ?: return
+		if (!isCurrent(request) || request.apiUrl.isBlank()) return
+		loadJob?.cancel()
+		loadJob = launchRequest(request, R.string.danmaku_load_failed) {
+			val saved = if (selection == null) matchStore.get(item.id) else null
+			// A broken saved episode must still be removable from the player menu.
+			if (saved != null) {
+				currentMatch = saved
+				manualMatchActive = true
+			}
+			val match = selection ?: saved ?: apiClient.match(request.apiUrl, item.toDanmakuFileName())
+			request.ensureCurrent()
+			val comments = apiClient.comments(request.apiUrl, match.episodeId)
+			request.ensureCurrent()
+			if (selection != null) matchStore.set(item.id, match)
+			currentMatch = match
+			manualMatchActive = selection != null || saved != null
+			showComments(comments, loaded = true)
+			val message = if (selection != null) R.string.danmaku_manual_match_loaded else R.string.danmaku_loaded
+			Toast.makeText(context, context.getString(message, comments.size), Toast.LENGTH_SHORT).show()
+		}
+	}
+
+	private fun searchManualMatches(request: Target, query: String) {
+		if (query.isBlank() || !isCurrent(request)) return
 		Toast.makeText(context, R.string.danmaku_searching, Toast.LENGTH_SHORT).show()
 		searchJob?.cancel()
-		searchJob = scope.launch {
-			try {
-				val candidates = apiClient.searchEpisodes(apiUrl, query)
-				if (candidates.isEmpty()) {
-					Toast.makeText(context, R.string.danmaku_search_no_results, Toast.LENGTH_LONG).show()
-				} else {
-					showAnimeCandidates(candidates)
-				}
-			} catch (error: CancellationException) {
-				throw error
-			} catch (error: Exception) {
-				Timber.w(error, "Unable to search danmaku episodes")
-				Toast.makeText(context, describe(error, R.string.danmaku_search_failed), Toast.LENGTH_LONG).show()
+		searchJob = launchRequest(request, R.string.danmaku_search_failed) {
+			val candidates = apiClient.searchEpisodes(request.apiUrl, query)
+			request.ensureCurrent()
+			if (candidates.isEmpty()) {
+				Toast.makeText(context, R.string.danmaku_search_no_results, Toast.LENGTH_LONG).show()
+			} else {
+				showAnimeCandidates(request, candidates)
 			}
 		}
 	}
 
-	private fun showAnimeCandidates(candidates: List<DanmakuAnimeCandidate>) {
+	private fun showAnimeCandidates(request: Target, candidates: List<DanmakuAnimeCandidate>) {
 		if (released) return
 		val labels = candidates.map { candidate ->
 			buildString {
@@ -202,7 +252,7 @@ class DanmakuController @JvmOverloads constructor(
 		activeDialog?.dismiss()
 		activeDialog = AlertDialog.Builder(context)
 			.setTitle(R.string.danmaku_choose_program)
-			.setItems(labels) { _, index -> showEpisodeCandidates(candidates[index]) }
+			.setItems(labels) { _, index -> showEpisodeCandidates(request, candidates[index]) }
 			.setNegativeButton(android.R.string.cancel, null)
 			.create()
 			.apply {
@@ -211,8 +261,8 @@ class DanmakuController @JvmOverloads constructor(
 			}
 	}
 
-	private fun showEpisodeCandidates(candidate: DanmakuAnimeCandidate) {
-		if (released) return
+	private fun showEpisodeCandidates(request: Target, candidate: DanmakuAnimeCandidate) {
+		if (!isCurrent(request)) return
 		val currentEpisode = playbackController.currentlyPlayingItem?.indexNumber?.minus(1) ?: 0
 		val initialIndex = currentEpisode.coerceIn(0, candidate.episodes.lastIndex)
 		val labels = candidate.episodes.map { episode ->
@@ -223,7 +273,10 @@ class DanmakuController @JvmOverloads constructor(
 			.setTitle(context.getString(R.string.danmaku_choose_episode, candidate.animeTitle))
 			.setSingleChoiceItems(labels, initialIndex) { dialog, index ->
 				dialog.dismiss()
-				applyManualMatch(candidate, candidate.episodes[index])
+				if (isCurrent(request)) {
+					val episode = candidate.episodes[index]
+					loadCurrentItem(DanmakuMatch(episode.episodeId, candidate.animeTitle, episode.episodeTitle))
+				}
 			}
 			.setNegativeButton(android.R.string.cancel, null)
 			.create()
@@ -234,39 +287,16 @@ class DanmakuController @JvmOverloads constructor(
 			}
 	}
 
-	private fun applyManualMatch(candidate: DanmakuAnimeCandidate, episode: DanmakuEpisodeCandidate) {
-		val item = playbackController.currentlyPlayingItem ?: return
-		val apiUrl = preferences[UserPreferences.danmakuApiUrl]
-		val match = DanmakuMatch(episode.episodeId, candidate.animeTitle, episode.episodeTitle)
-		loadJob?.cancel()
-		loadJob = scope.launch {
-			try {
-				val comments = apiClient.comments(apiUrl, match.episodeId)
-				if (item.id == playbackController.currentlyPlayingItem?.id) {
-					matchStore.set(item.id, match)
-					currentMatch = match
-					manualMatchActive = true
-					showComments(comments, loaded = true)
-					Toast.makeText(context, context.getString(R.string.danmaku_manual_match_loaded, comments.size), Toast.LENGTH_SHORT).show()
-				}
-			} catch (error: CancellationException) {
-				throw error
-			} catch (error: Exception) {
-				Timber.w(error, "Unable to load manually matched danmaku")
-				Toast.makeText(context, describe(error, R.string.danmaku_load_failed), Toast.LENGTH_LONG).show()
-			}
-		}
-	}
-
 	private fun showComments(comments: List<DanmakuItem>, loaded: Boolean) {
 		commentsLoaded = loaded
+		if (comments.isNotEmpty() && preferences[UserPreferences.danmakuEnabled]) syncPlayback()
 		view.setItems(comments)
 	}
 
 	@Suppress("SpreadOperator")
 	private fun describe(error: Exception, @StringRes fallback: Int): String = when (error) {
-		is DanmakuApiException -> error.serverMessage ?: context.getString(error.messageRes, *error.formatArgs)
-		else -> error.message ?: context.getString(fallback)
+		is DanmakuApiException -> context.getString(error.messageRes, *error.formatArgs)
+		else -> context.getString(fallback)
 	}
 
 	private fun applyPreferences() {
@@ -280,6 +310,7 @@ class DanmakuController @JvmOverloads constructor(
 
 	private companion object {
 		const val PLAYBACK_SYNC_INTERVAL_MS = 100L
+		const val DISABLED_INTERVAL_MS = 500L
 		const val DIALOG_INPUT_PADDING_DP = 24
 	}
 }

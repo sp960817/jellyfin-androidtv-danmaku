@@ -22,7 +22,7 @@ android {
 
 		// Release version
 		applicationId = namespace
-		versionName = project.getVersionName("0.20.3-danmaku.1")
+		versionName = project.getVersionName("0.20.3-danmaku.2")
 		versionCode = getVersionCode(versionName!!)
 	}
 

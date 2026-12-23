@@ -12,7 +12,10 @@ private val scriptedModes = 7..9
 internal fun isScriptedDanmaku(mode: Int): Boolean = mode in scriptedModes
 
 /** Canvas draws a single line only, so multi-line comments are joined. */
-internal fun singleLineDanmakuText(text: String): String = text.trim().replace(lineBreaks, " ")
+internal fun singleLineDanmakuText(text: String): String {
+	val trimmed = text.trim()
+	return if ('\n' in trimmed || '\r' in trimmed) trimmed.replace(lineBreaks, " ") else trimmed
+}
 
 /**
  * Collapses equal texts into their first occurrence, labelled with the number of repeats.

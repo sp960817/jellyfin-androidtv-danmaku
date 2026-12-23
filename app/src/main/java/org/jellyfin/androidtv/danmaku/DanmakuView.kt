@@ -25,11 +25,10 @@ class DanmakuView @JvmOverloads constructor(
 ) : View(context, attrs) {
 	private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 	private val playbackClock = DanmakuPlaybackClock()
-	private val bitmapCache = object : LruCache<BitmapKey, Bitmap>(BITMAP_CACHE_KB) {
-		override fun sizeOf(key: BitmapKey, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+	// Placement identity includes the layout and its text size without allocating a key on every frame.
+	private val bitmapCache = object : LruCache<PlacedDanmaku, Bitmap>(BITMAP_CACHE_BYTES) {
+		override fun sizeOf(key: PlacedDanmaku, value: Bitmap): Int = value.byteCount
 	}
-
-	private data class BitmapKey(val text: String, val color: Int, val textSizePx: Float)
 
 	private class LayoutRequest(
 		val items: List<DanmakuItem>,
@@ -50,7 +49,9 @@ class DanmakuView @JvmOverloads constructor(
 		val rowHeightPx: Float,
 		val areaHeightPx: Float,
 		val verticalPaddingPx: Float,
-	)
+	) {
+		val prerender = DanmakuPrerenderWindow(layout)
+	}
 
 	private var scope: CoroutineScope? = null
 	private var layoutJob: Job? = null
@@ -59,6 +60,7 @@ class DanmakuView @JvmOverloads constructor(
 	private var items: List<DanmakuItem> = emptyList()
 	private var playbackRunning = false
 	private var lastDrawnPositionMs = Long.MIN_VALUE
+	private var nextChangeMs = Long.MIN_VALUE
 
 	var timeOffsetMs: Long = 0
 		set(value) {
@@ -99,6 +101,8 @@ class DanmakuView @JvmOverloads constructor(
 
 	/** [value] must be sorted by time. */
 	fun setItems(value: List<DanmakuItem>) {
+		prerenderJob?.cancel()
+		bitmapCache.evictAll()
 		items = value
 		renderState = null
 		scheduleLayout()
@@ -109,10 +113,17 @@ class DanmakuView @JvmOverloads constructor(
 		val now = SystemClock.uptimeMillis()
 		playbackRunning = isPlaying
 		playbackClock.sync(positionMs, isPlaying, playbackSpeed, now)
-		val clockPositionMs = playbackClock.positionAt(now)
-		if (isPlaying || clockPositionMs != lastDrawnPositionMs) postInvalidateOnAnimation()
-		prerenderUpcoming(clockPositionMs + timeOffsetMs)
+		if (renderState == null) return
+		val positionMsWithOffset = playbackClock.positionAt(now) + timeOffsetMs
+		val movedBack = positionMsWithOffset < lastDrawnPositionMs
+		val crossedBoundary = positionMsWithOffset > lastDrawnPositionMs && positionMsWithOffset >= nextChangeMs
+		if (movedBack || crossedBoundary || (isPlaying && needsAnimation(now))) postInvalidateOnAnimation()
+		prerenderUpcoming(positionMsWithOffset)
 	}
+
+	// Wake just before the next start or expiry. The controller samples playback every 100 ms.
+	private fun needsAnimation(now: Long): Boolean =
+		playbackClock.positionAt(now + FRAME_LOOKAHEAD_MS) + timeOffsetMs >= nextChangeMs
 
 	override fun onAttachedToWindow() {
 		super.onAttachedToWindow()
@@ -123,6 +134,7 @@ class DanmakuView @JvmOverloads constructor(
 	override fun onDetachedFromWindow() {
 		scope?.cancel()
 		scope = null
+		renderState = null
 		bitmapCache.evictAll()
 		super.onDetachedFromWindow()
 	}
@@ -135,24 +147,26 @@ class DanmakuView @JvmOverloads constructor(
 	override fun onDraw(canvas: Canvas) {
 		super.onDraw(canvas)
 		// The frame's vsync time advances evenly, unlike the moment this method happens to run.
-		val positionMs = playbackClock.positionAt(AnimationUtils.currentAnimationTimeMillis())
+		val frameTime = AnimationUtils.currentAnimationTimeMillis()
+		val positionMs = playbackClock.positionAt(frameTime) + timeOffsetMs
 		lastDrawnPositionMs = positionMs
 		val state = renderState ?: return
 
 		bitmapPaint.alpha = opacityPercent.coerceIn(MIN_OPACITY_PERCENT, 100) * 255 / 100
 		val canvasState = canvas.save()
 		canvas.clipRect(0f, 0f, width.toFloat(), state.areaHeightPx)
-		state.layout.forEachVisible(positionMs + timeOffsetMs) { comment, x ->
+		nextChangeMs = state.layout.forEachVisible(positionMs) { comment, x ->
 			val baseline = danmakuBaselineY(comment.track, state.rowHeightPx, state.painter.ascent, state.verticalPaddingPx)
-			drawComment(canvas, state.painter, comment.item, x, baseline)
+			drawComment(canvas, state.painter, comment, x, baseline)
 		}
 		canvas.restoreToCount(canvasState)
-		if (playbackRunning) postInvalidateOnAnimation()
+		if (playbackRunning && needsAnimation(frameTime)) postInvalidateOnAnimation()
 	}
 
-	private fun drawComment(canvas: Canvas, painter: DanmakuTextPainter, item: DanmakuItem, x: Float, baseline: Float) {
-		val bitmap = bitmapCache.get(bitmapKey(item, painter))
+	private fun drawComment(canvas: Canvas, painter: DanmakuTextPainter, comment: PlacedDanmaku, x: Float, baseline: Float) {
+		val bitmap = bitmapCache.get(comment)
 		if (bitmap == null) {
+			val item = comment.item
 			painter.draw(canvas, item.text, item.opaqueColor, x, baseline, bitmapPaint.alpha)
 		} else {
 			val padding = painter.bitmapPaddingPx
@@ -164,24 +178,22 @@ class DanmakuView @JvmOverloads constructor(
 	private fun prerenderUpcoming(timeMs: Long) {
 		if (!isShown || prerenderJob?.isActive == true) return
 		val state = renderState ?: return
-		val pending = state.layout.startingWithin(timeMs, timeMs + PRERENDER_AHEAD_MS).filter { comment ->
-			// Bitmaps wider than the GPU texture limit are silently not drawn; such text is drawn directly.
-			comment.widthPx <= MAX_BITMAP_TEXT_WIDTH_PX && bitmapCache.get(bitmapKey(comment.item, state.painter)) == null
-		}
+		val pending = state.prerender.advance(timeMs)
 		if (pending.isEmpty()) return
 		prerenderJob = scope?.launch(Dispatchers.Default) {
 			val painter = state.painter.copy()
 			for (comment in pending) {
 				ensureActive()
+				// Very wide text is always drawn directly to avoid the GPU texture size limit.
+				if (comment.widthPx > MAX_BITMAP_TEXT_WIDTH_PX || bitmapCache.get(comment) != null) continue
 				val item = comment.item
-				val bitmap = runCatching { painter.renderBitmap(item.text, item.opaqueColor, comment.widthPx) }.getOrNull() ?: break
-				bitmapCache.put(bitmapKey(item, painter), bitmap)
+				val bitmap = runCatching { painter.renderBitmap(item.text, item.opaqueColor, comment.widthPx) }
+					.getOrNull() ?: return@launch
+				ensureActive()
+				bitmapCache.put(comment, bitmap)
 			}
 		}
 	}
-
-	private fun bitmapKey(item: DanmakuItem, painter: DanmakuTextPainter) =
-		BitmapKey(item.text, item.opaqueColor, painter.textSizePx)
 
 	/** Measuring and placing a whole episode is too slow for a frame, so the old layout stays until the new one is ready. */
 	private fun scheduleLayout() {
@@ -213,6 +225,9 @@ class DanmakuView @JvmOverloads constructor(
 				}
 				buildRenderState(request, painter, widths)
 			}
+			prerenderJob?.cancel()
+			bitmapCache.evictAll()
+			prerenderUpcoming(playbackClock.positionAt(SystemClock.uptimeMillis()) + timeOffsetMs)
 			invalidate()
 		}
 	}
@@ -243,8 +258,8 @@ class DanmakuView @JvmOverloads constructor(
 		const val TRACK_VERTICAL_GAP_DP = 4f
 		const val TRACK_HORIZONTAL_GAP_DP = 24f
 		const val VERTICAL_PADDING_DP = 6f
-		const val BITMAP_CACHE_KB = 12 * 1024
+		const val BITMAP_CACHE_BYTES = 12 * 1024 * 1024
 		const val MAX_BITMAP_TEXT_WIDTH_PX = 2_000f
-		const val PRERENDER_AHEAD_MS = 2_000L
+		const val FRAME_LOOKAHEAD_MS = 150L
 	}
 }

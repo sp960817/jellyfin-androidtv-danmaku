@@ -1,7 +1,5 @@
 package org.jellyfin.androidtv.danmaku
 
-import kotlin.math.max
-
 internal class PlacedDanmaku(
 	val item: DanmakuItem,
 	val widthPx: Float,
@@ -17,17 +15,29 @@ internal class DanmakuLayout(
 ) {
 	private val maximumLifetimeMs = comments.maxOfOrNull(PlacedDanmaku::lifetimeMs) ?: 0L
 
-	inline fun forEachVisible(timeMs: Long, action: (comment: PlacedDanmaku, x: Float) -> Unit) {
+	/** Draw the current frame and return the next media time that needs a redraw, or now for motion. */
+	inline fun forEachVisible(timeMs: Long, action: (comment: PlacedDanmaku, x: Float) -> Unit): Long {
+		var nextChangeMs = Long.MAX_VALUE
 		for (index in indexAt(timeMs - maximumLifetimeMs) until comments.size) {
 			val comment = comments[index]
 			val ageMs = timeMs - comment.item.timeMs
-			if (ageMs < 0) break
-			if (ageMs <= comment.lifetimeMs) action(comment, xAt(comment, ageMs))
+			if (ageMs < 0) return minOf(nextChangeMs, comment.item.timeMs)
+			if (ageMs >= comment.lifetimeMs) continue
+			action(comment, xAt(comment, ageMs))
+			nextChangeMs = when (comment.item.mode) {
+				MODE_TOP, MODE_BOTTOM -> minOf(nextChangeMs, comment.item.timeMs + comment.lifetimeMs)
+				else -> timeMs
+			}
 		}
+		return nextChangeMs
 	}
 
-	fun startingWithin(fromMs: Long, untilMs: Long): List<PlacedDanmaku> =
-		comments.subList(indexAt(fromMs), max(indexAt(fromMs), indexAt(untilMs)))
+	fun startingWithin(fromMs: Long, untilMs: Long): List<PlacedDanmaku> {
+		if (untilMs <= fromMs) return emptyList()
+		val start = indexAt(fromMs)
+		val end = indexAt(untilMs)
+		return if (end == start) emptyList() else comments.subList(start, end)
+	}
 
 	fun xAt(comment: PlacedDanmaku, ageMs: Long): Float = when (comment.item.mode) {
 		MODE_TOP, MODE_BOTTOM -> (viewportWidthPx - comment.widthPx) / 2f
@@ -43,6 +53,29 @@ internal class DanmakuLayout(
 			if (comments[middle].item.timeMs < timeMs) low = middle + 1 else high = middle
 		}
 		return low
+	}
+}
+
+/** Only rasterize newly encountered comments, even when the whole window does not fit the LRU cache. */
+internal class DanmakuPrerenderWindow(private val layout: DanmakuLayout) {
+	private var previousMs: Long? = null
+
+	fun advance(timeMs: Long): List<PlacedDanmaku> {
+		val previous = previousMs
+		previousMs = timeMs
+		val end = timeMs + PRERENDER_AHEAD_MS
+		if (previous != null && timeMs in previous..(previous + PRERENDER_AHEAD_MS)) {
+			return layout.startingWithin(previous + PRERENDER_AHEAD_MS, end)
+		}
+		// On first load and seeks, include text that has already entered the screen.
+		return buildList {
+			layout.forEachVisible(timeMs) { comment, _ -> add(comment) }
+			addAll(layout.startingWithin(timeMs + 1, end))
+		}
+	}
+
+	private companion object {
+		const val PRERENDER_AHEAD_MS = 2_000L
 	}
 }
 
@@ -70,7 +103,8 @@ internal fun buildDanmakuLayout(
 		if (tracks[index] < 0) return@mapIndexedNotNull null
 		val lifetimeMs = when (item.mode) {
 			MODE_TOP, MODE_BOTTOM -> FIXED_DURATION_MS
-			else -> ((viewportWidthPx + widths[index]) / pixelsPerMs).toLong()
+			// Include the last partially visible millisecond of scrolling text.
+			else -> ((viewportWidthPx + widths[index]) / pixelsPerMs).toLong() + 1
 		}
 		PlacedDanmaku(item, widths[index], tracks[index], lifetimeMs)
 	}

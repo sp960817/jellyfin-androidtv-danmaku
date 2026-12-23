@@ -1,5 +1,6 @@
 package org.jellyfin.androidtv.danmaku
 
+import androidx.annotation.StringRes
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -16,6 +17,14 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import org.jellyfin.androidtv.R
+
+/** Carries a localizable description, or the text sent by the danmaku source when there is one. */
+internal class DanmakuApiException(
+	@param:StringRes val messageRes: Int,
+	val serverMessage: String? = null,
+	vararg val formatArgs: Any,
+) : IOException(serverMessage)
 
 class DanmuApiClient {
 	private val json = Json { ignoreUnknownKeys = true }
@@ -25,13 +34,13 @@ class DanmuApiClient {
 		val response = request(endpoint(apiUrl, "match"), "POST", payload)
 		val root = json.parseToJsonElement(response).jsonObject
 		if (root["success"]?.jsonPrimitive?.booleanOrNull == false) {
-			throw IOException(root["errorMessage"]?.jsonPrimitive?.contentOrNull ?: "弹幕匹配失败")
+			throw DanmakuApiException(R.string.danmaku_match_failed, root["errorMessage"]?.jsonPrimitive?.contentOrNull)
 		}
 		val match = root["matches"]?.jsonArray?.firstOrNull()?.jsonObject
-			?: throw IOException("没有匹配到弹幕")
+			?: throw DanmakuApiException(R.string.danmaku_match_not_found)
 		DanmakuMatch(
 			episodeId = match["episodeId"]?.jsonPrimitive?.longOrNull
-				?: throw IOException("弹幕源返回了无效的剧集 ID"),
+				?: throw DanmakuApiException(R.string.danmaku_match_failed),
 			animeTitle = match["animeTitle"]?.jsonPrimitive?.contentOrNull.orEmpty(),
 			episodeTitle = match["episodeTitle"]?.jsonPrimitive?.contentOrNull.orEmpty(),
 		)
@@ -41,9 +50,9 @@ class DanmuApiClient {
 		val response = request(endpoint(apiUrl, "comment/$episodeId?withRelated=true&chConvert=1&format=json"))
 		val root = json.parseToJsonElement(response).jsonObject
 		if (root["success"]?.jsonPrimitive?.booleanOrNull == false) {
-			throw IOException(root["errorMessage"]?.jsonPrimitive?.contentOrNull ?: "弹幕加载失败")
+			throw DanmakuApiException(R.string.danmaku_load_failed, root["errorMessage"]?.jsonPrimitive?.contentOrNull)
 		}
-		parseDanmakuComments(response)
+		mergeRepeatedDanmaku(parseDanmakuComments(response))
 	}
 
 	suspend fun searchEpisodes(apiUrl: String, anime: String): List<DanmakuAnimeCandidate> = withContext(Dispatchers.IO) {
@@ -51,7 +60,7 @@ class DanmuApiClient {
 		val response = request(endpoint(apiUrl, "search/episodes?anime=$encodedAnime"))
 		val root = json.parseToJsonElement(response).jsonObject
 		if (root["success"]?.jsonPrimitive?.booleanOrNull == false) {
-			throw IOException(root["errorMessage"]?.jsonPrimitive?.contentOrNull ?: "弹幕搜索失败")
+			throw DanmakuApiException(R.string.danmaku_search_failed, root["errorMessage"]?.jsonPrimitive?.contentOrNull)
 		}
 		parseDanmakuEpisodeSearch(response)
 	}
@@ -75,11 +84,17 @@ class DanmuApiClient {
 			val status = connection.responseCode
 			val stream = if (status in 200..299) connection.inputStream else connection.errorStream
 			val response = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-			if (status !in 200..299) throw IOException("弹幕源请求失败（HTTP $status）${response.take(160)}")
+			if (status !in 200..299) {
+				throw DanmakuApiException(R.string.danmaku_request_failed, null, status, response.take(MAX_ERROR_LENGTH))
+			}
 			return response
 		} finally {
 			connection.disconnect()
 		}
+	}
+
+	private companion object {
+		const val MAX_ERROR_LENGTH = 160
 	}
 }
 
@@ -111,7 +126,7 @@ internal fun parseDanmakuEpisodeSearch(response: String): List<DanmakuAnimeCandi
 
 internal fun normalizeDanmuApiBaseUrl(apiUrl: String): String {
 	val base = apiUrl.trim().trimEnd('/')
-	if (base.isBlank()) throw IOException("请先在设置中填写弹幕源地址")
+	if (base.isBlank()) throw DanmakuApiException(R.string.danmaku_api_required)
 	return if (base.endsWith("/api/v2")) base else "$base/api/v2"
 }
 
@@ -127,12 +142,13 @@ internal fun parseDanmakuComments(response: String): List<DanmakuItem> {
 		val text = item["m"]?.jsonPrimitive?.contentOrNull
 			?: item["content"]?.jsonPrimitive?.contentOrNull
 			?: return@mapNotNull null
-		if (text.isBlank()) return@mapNotNull null
+		val mode = packed?.getOrNull(1)?.toIntOrNull() ?: item["mode"]?.jsonPrimitive?.intOrNull ?: 1
+		if (text.isBlank() || isScriptedDanmaku(mode)) return@mapNotNull null
 		DanmakuItem(
 			timeMs = timeMs.coerceAtLeast(0),
-			mode = packed?.getOrNull(1)?.toIntOrNull() ?: item["mode"]?.jsonPrimitive?.intOrNull ?: 1,
+			mode = mode,
 			color = packed?.getOrNull(2)?.toIntOrNull() ?: item["color"]?.jsonPrimitive?.intOrNull ?: 0xFFFFFF,
-			text = text,
+			text = singleLineDanmakuText(text),
 		)
 	}.sortedBy(DanmakuItem::timeMs)
 }
